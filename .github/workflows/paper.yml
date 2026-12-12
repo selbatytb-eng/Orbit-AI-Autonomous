@@ -1,0 +1,26 @@
+name: ORBIT paper simulation
+on:
+  workflow_dispatch:
+jobs:
+  paper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      ORBIT_MODEL: ${{ vars.ORBIT_MODEL }}
+      ORBIT_COMMITTEE_MODELS: ${{ vars.ORBIT_COMMITTEE_MODELS }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate configuration
+        run: |
+          python -c 'import os; assert all(os.environ.get(k) for k in ("OPENROUTER_API_KEY","ORBIT_MODEL","ORBIT_COMMITTEE_MODELS")), "Missing API configuration"'
+      - run: python -m unittest -v test_orbit
+      - run: python orbit.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: paper-state
+          path: state.json
+          if-no-files-found: error
