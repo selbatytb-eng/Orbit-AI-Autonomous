@@ -21,15 +21,47 @@ def save(s):
     tmp.write_text(json.dumps(s, indent=2))
     tmp.replace(STATE)
 
-def market(symbol):
-    rows = request("https://api.binance.com/api/v3/klines?symbol="+symbol+"&interval=5m&limit=101")
+def market(symbol, interval="5m"):
+    rows = request("https://api.binance.com/api/v3/klines?symbol="+symbol+"&interval="+interval+"&limit=101")
     return [{"open":float(r[1]),"high":float(r[2]),"low":float(r[3]),"close":float(r[4]),"volume":float(r[5])} for r in rows[:-1]], float(rows[-1][1])
+
+def indicators(candles):
+    c = [x["close"] for x in candles]
+    def ema(values, n):
+        out = [sum(values[:n])/n]
+        for v in values[n:]:
+            out.append(out[-1]+2/(n+1)*(v-out[-1]))
+        return out
+    def wilder(values,n):
+        a=sum(values[:n])/n
+        for v in values[n:]: a=(a*(n-1)+v)/n
+        return a
+    delta=[b-a for a,b in zip(c,c[1:])]
+    gain=wilder([max(x,0) for x in delta],14)
+    loss=wilder([max(-x,0) for x in delta],14)
+    fast,slow=ema(c,12),ema(c,26)
+    macd=[a-b for a,b in zip(fast[-len(slow):],slow)]
+    signal=ema(macd,9)[-1]
+    tr=[max(x["high"]-x["low"],abs(x["high"]-p["close"]),abs(x["low"]-p["close"])) for p,x in zip(candles,candles[1:])]
+    window=candles[-20:]
+    volume=sum(x["volume"] for x in window)
+    mean=sum(c[-20:])/20
+    sd=math.sqrt(sum((x-mean)**2 for x in c[-20:])/20)
+    return {"rsi14":100-100/(1+gain/loss) if loss else (100 if gain else 50),
+            "ema9":ema(c,9)[-1],"ema21":ema(c,21)[-1],"ema50":ema(c,50)[-1],
+            "macd":macd[-1],"macd_signal":signal,"macd_histogram":macd[-1]-signal,
+            "atr14":wilder(tr,14),"vwap20":sum((x["high"]+x["low"]+x["close"])/3*x["volume"] for x in window)/volume if volume else None,
+            "bollinger_middle":mean,"bollinger_upper":mean+2*sd,"bollinger_lower":mean-2*sd}
 
 def decide(symbol, candles, position):
     key = os.environ.get("OPENROUTER_API_KEY")
     if not key: return {"action":"HOLD"}
     model = os.environ["ORBIT_MODEL"]
-    prompt = {"symbol":symbol,"candles":candles,"position":position,"round_trip_cost":2*COST}
+    frames = {"5m": indicators(candles)}
+    for interval in ("15m","1h","4h"):
+        history, _ = market(symbol, interval)
+        frames[interval] = indicators(history)
+    prompt = {"symbol":symbol,"candles":candles,"indicators":frames,"position":position,"round_trip_cost":2*COST}
     result = request("https://openrouter.ai/api/v1/chat/completions", {"model":model,"messages":[{"role":"system","content":"Paper trading only. Return JSON with action BUY, SELL or HOLD, stop and target as absolute prices. Avoid weak opportunities and account for fees. Long only."},{"role":"user","content":json.dumps(prompt)}],"response_format":{"type":"json_object"}},key)
     return json.loads(result["choices"][0]["message"]["content"])
 
