@@ -115,9 +115,37 @@ def apply(s, symbol, price, d):
     s["cash"] -= cost
     s["positions"][symbol] = {"qty":qty,"cost":cost,"stop":stop,"target":target}
 
+def scan_market():
+    base="https://api.binance.com/api/v3/"
+    info=request(base+"exchangeInfo")
+    excluded={"USDC","FDUSD","TUSD","USDP","DAI","EUR","EURI","USD1","USDE","PYUSD","BUSD","USTC","USDS"}
+    allowed={x["symbol"] for x in info["symbols"] if x["status"]=="TRADING" and x["quoteAsset"]=="USDT" and x.get("isSpotTradingAllowed") and x["baseAsset"] not in excluded}
+    tickers=request(base+"ticker/24hr")
+    universe=sorted((x for x in tickers if x["symbol"] in allowed),key=lambda x:float(x["quoteVolume"]),reverse=True)[:100]
+    ranked=[]
+    for x in universe:
+        bid,ask=float(x["bidPrice"]),float(x["askPrice"])
+        if not 0<bid<ask: continue
+        spread=10000*(ask-bid)/((ask+bid)/2)
+        if spread>15: continue
+        last=float(x["lastPrice"])
+        if last<=0: continue
+        movement=abs(float(x["priceChangePercent"]))
+        amplitude=100*(float(x["highPrice"])-float(x["lowPrice"]))/last
+        score=math.log1p(float(x["quoteVolume"]))*min(amplitude,20)/(1+spread)* (1+min(movement,10)/10)
+        ranked.append((score,x["symbol"]))
+    ranked.sort(reverse=True)
+    print("Scanner:",len(universe),"markets;",len(ranked),"passed spread filter")
+    return [symbol for _,symbol in ranked[:10]]
+
 def main():
     s = load()
-    for symbol in SYMBOLS:
+    try:
+        candidates=scan_market()
+    except Exception as e:
+        print("Scanner unavailable:",type(e).__name__)
+        candidates=[]
+    for symbol in dict.fromkeys([*s["positions"],*candidates]):
         try:
             candles,price = market(symbol)
             p = s["positions"].get(symbol)
