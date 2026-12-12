@@ -23,7 +23,7 @@ def save(s):
 
 def market(symbol, interval="5m"):
     rows = request("https://api.binance.com/api/v3/klines?symbol="+symbol+"&interval="+interval+"&limit=101")
-    return [{"open":float(r[1]),"high":float(r[2]),"low":float(r[3]),"close":float(r[4]),"volume":float(r[5])} for r in rows[:-1]], float(rows[-1][1])
+    return [{"open":float(r[1]),"high":float(r[2]),"low":float(r[3]),"close":float(r[4]),"volume":float(r[5]),"taker_buy_volume":float(r[9])} for r in rows[:-1]], float(rows[-1][1])
 
 def indicators(candles):
     c = [x["close"] for x in candles]
@@ -53,6 +53,35 @@ def indicators(candles):
             "atr14":wilder(tr,14),"vwap20":sum((x["high"]+x["low"]+x["close"])/3*x["volume"] for x in window)/volume if volume else None,
             "bollinger_middle":mean,"bollinger_upper":mean+2*sd,"bollinger_lower":mean-2*sd}
 
+def order_book(symbol):
+    book = request("https://api.binance.com/api/v3/depth?symbol="+symbol+"&limit=100")
+    bids = [(float(p),float(q)) for p,q in book["bids"]]
+    asks = [(float(p),float(q)) for p,q in book["asks"]]
+    bid,ask = bids[0][0],asks[0][0]
+    if not 0 < bid < ask:
+        raise ValueError("Invalid order book")
+    mid=(bid+ask)/2
+    def depth(levels, band):
+        return sum(p*q for p,q in levels if abs(p-mid)/mid <= band)
+    bands={}
+    for band in (0.001,0.005,0.01):
+        b,a=depth(bids,band),depth(asks,band)
+        bands[str(band)]={"bid_usdt":b,"ask_usdt":a,
+                          "imbalance":(b-a)/(b+a) if b+a else None,
+                          "full_band_covered":bids[-1][0]<=mid*(1-band) and asks[-1][0]>=mid*(1+band)}
+    return {"best_bid":bid,"best_ask":ask,"spread_bps":10000*(ask-bid)/mid,
+            "depth_bands":bands,"largest_bids":sorted(bids,key=lambda x:x[0]*x[1],reverse=True)[:3],
+            "largest_asks":sorted(asks,key=lambda x:x[0]*x[1],reverse=True)[:3],
+            "snapshot_id":book["lastUpdateId"]}
+
+def volume_analysis(candles):
+    recent=candles[-20:]
+    baseline=sum(x["volume"] for x in recent[:-1])/19
+    total=sum(x["volume"] for x in recent)
+    return {"relative_volume":recent[-1]["volume"]/baseline if baseline else None,
+            "taker_buy_share":sum(x["taker_buy_volume"] for x in recent)/total if total else None,
+            "last_volume":recent[-1]["volume"]}
+
 def decide(symbol, candles, position):
     key = os.environ.get("OPENROUTER_API_KEY")
     if not key: return {"action":"HOLD"}
@@ -61,8 +90,8 @@ def decide(symbol, candles, position):
     for interval in ("15m","1h","4h"):
         history, _ = market(symbol, interval)
         frames[interval] = indicators(history)
-    prompt = {"symbol":symbol,"candles":candles,"indicators":frames,"position":position,"round_trip_cost":2*COST}
-    result = request("https://openrouter.ai/api/v1/chat/completions", {"model":model,"messages":[{"role":"system","content":"Paper trading only. Return JSON with action BUY, SELL or HOLD, stop and target as absolute prices. Avoid weak opportunities and account for fees. Long only."},{"role":"user","content":json.dumps(prompt)}],"response_format":{"type":"json_object"}},key)
+    prompt = {"symbol":symbol,"candles":candles,"indicators":frames,"order_book":order_book(symbol),"volume_analysis":volume_analysis(candles),"position":position,"round_trip_cost":2*COST}
+    result = request("https://openrouter.ai/api/v1/chat/completions", {"model":model,"messages":[{"role":"system","content":"Paper trading only. Return JSON with action BUY, SELL or HOLD, stop and target as absolute prices. Avoid weak opportunities and account for fees. Long only. Order book is a transient snapshot; displayed orders may be cancelled. Do not treat imbalance as guaranteed direction."},{"role":"user","content":json.dumps(prompt)}],"response_format":{"type":"json_object"}},key)
     return json.loads(result["choices"][0]["message"]["content"])
 
 def apply(s, symbol, price, d):
